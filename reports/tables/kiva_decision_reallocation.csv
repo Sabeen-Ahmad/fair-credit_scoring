@@ -1,0 +1,4 @@
+Dataset,Group,Total,Unchanged_Approved,Unchanged_Declined,Flipped_Declined_to_Approved,Rescued_Qualified_TP,Added_Defaulters_FP,Flipped_Approved_to_Declined,Avoided_Defaulters_TN,Lost_Qualified_FN,Net_Qualified_Gain
+Kiva Microfinance,Overall,112243,87307,20163,2361,1994,367,2412,316,2096,-102
+Kiva Microfinance,Female (0),85301,69728,12801,628,596,32,2144,250,1894,-1298
+Kiva Microfinance,Male (1),26942,17579,7362,1733,1398,335,268,66,202,1196

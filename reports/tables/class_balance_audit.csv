@@ -1,0 +1,9 @@
+Dataset,Split,Total,Target_0,Target_1,Target_0_Pct,Target_1_Pct,Imbalance_Ratio,Gender_0_Pct,Gender_1_Pct
+Kiva Microfinance,Train (Before Undersampling),336726,24534,312192,7.29,92.71,12.72,76.0,24.0
+Kiva Microfinance,Train (After Undersampling 50/50),49068,24534,24534,50.0,50.0,1.0,63.32,36.68
+Kiva Microfinance,Validation (Real),112243,8177,104066,7.29,92.71,12.73,76.0,24.0
+Kiva Microfinance,Test (Real),112243,8177,104066,7.29,92.71,12.73,76.0,24.0
+Home Credit Default Risk,Train (Before Undersampling),184503,14895,169608,8.07,91.93,11.39,65.84,34.16
+Home Credit Default Risk,Train (After Undersampling 50/50),29790,14895,14895,50.0,50.0,1.0,61.77,38.23
+Home Credit Default Risk,Validation (Real),61502,4965,56537,8.07,91.93,11.39,65.84,34.16
+Home Credit Default Risk,Test (Real),61502,4965,56537,8.07,91.93,11.39,65.84,34.16

@@ -1,0 +1,17 @@
+Dataset,Source Table,Quality Check,Result
+Kiva,kiva_loans.csv,Raw rows x cols,671205 x 20
+Kiva,kiva_loans.csv,Duplicate loan IDs,0
+Kiva,kiva_loans.csv,Missing borrower_genders,4221
+Kiva,kiva_loans.csv,Non-positive loan_amount,0
+Kiva,kiva_loans.csv,Dropped multi/ambiguous gender rows,105772
+Kiva,loan_theme_ids.csv,Unique loan IDs,779092
+Kiva,loan_theme_ids.csv,Loan Theme Type match rate,97.67%
+Kiva,kiva_mpi_region_locations.csv,Raw rows with missing MPI,1788/2772
+Kiva,kiva_mpi_region_locations.csv,Final MPI coverage,84.07%
+Kiva,loan_themes_by_region.csv,Missing rural_pct,1392
+Kiva,loan_themes_by_region.csv,Final rural_pct coverage,88.20%
+Kiva,Cleaned,Dropped post-posting/ID/duplicate cols,"lender_count, partner_id, country_code, funded_amount, timestamps"
+Kiva,Merged,Grouped Loan Theme Type into top 20 + Other,21 categories
+Kiva,Merged,Grouped activity into top 30 + Other,31 categories
+Kiva,Merged,Dropped high-cardinality col (region),10724 unique
+Kiva,kiva_clean.parquet,Final processed shape,561212 x 223

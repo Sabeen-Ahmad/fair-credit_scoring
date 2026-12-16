@@ -1,0 +1,4 @@
+Dataset,Group,Total,Unchanged_Approved,Unchanged_Declined,Flipped_Declined_to_Approved,Rescued_Qualified_TP,Added_Defaulters_FP,Flipped_Approved_to_Declined,Avoided_Defaulters_TN,Lost_Qualified_FN,Net_Qualified_Gain
+Home Credit Default Risk,Overall,61502,48260,11066,1075,940,135,1101,128,973,-33
+Home Credit Default Risk,Female (0),40490,32718,6567,211,187,24,994,107,887,-700
+Home Credit Default Risk,Male (1),21012,15542,4499,864,753,111,107,21,86,667

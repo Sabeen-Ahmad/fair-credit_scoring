@@ -1,0 +1,5 @@
+Dataset,Source Table,Quality Check,Result
+Home Credit,application_train.csv,Raw rows x cols,307511 x 122
+Home Credit,application_train.csv,Dropped XNA gender rows,4
+Home Credit,application_train.csv,DAYS_EMPLOYED==365243 anomalies fixed,55374
+Home Credit,home_credit_clean.parquet,Final processed shape,307507 x 239
