@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 import joblib
 import numpy as np
@@ -177,7 +178,7 @@ def get_ui_schema(bundle, scen_df):
 
     for cg in cat_groups:
         opts = sorted([c for c in feats if c.startswith(cg['prefix'])])
-        cg['options'] = [{'col': o, 'label': o[len(cg['prefix']):].replace('_', ' ')} for o in opts[:25]]
+        cg['options'] = [{'col': o, 'label': o[len(cg['prefix']):].replace('_', ' ')} for o in opts]
 
     median_vals = _extract_form_values(prefix, feats, dict(bundle['median_template']))
     median_vals['gender'] = 0
@@ -269,6 +270,338 @@ def score_from_form(bundle, scen_df, payload):
         'counterfactual_diff': res['counterfactual_diff'],
         'derived': derived,
         'models': models_out,
-        'pos_drivers': [{'feature': f, 'contrib': round(float(c), 4)} for f, c in res['pos_drivers']],
-        'neg_drivers': [{'feature': f, 'contrib': round(float(c), 4)} for f, c in res['neg_drivers']],
+        'pos_drivers': [
+            {'feature': f, 'label': friendly_feature_label(f), 'contrib': round(float(c), 4)}
+            for f, c in res['pos_drivers']
+        ],
+        'neg_drivers': [
+            {'feature': f, 'label': friendly_feature_label(f), 'contrib': round(float(c), 4)}
+            for f, c in res['neg_drivers']
+        ],
+    }
+
+
+_FRIENDLY_MAP = {
+    'EXT_SOURCE_1': 'External Credit Bureau Score #1',
+    'EXT_SOURCE_2': 'External Credit Bureau Score #2',
+    'EXT_SOURCE_3': 'External Credit Bureau Score #3',
+    'AMT_INCOME_TOTAL': 'Declared Annual Income',
+    'AMT_CREDIT': 'Requested Loan Principal',
+    'AMT_GOODS_PRICE': 'Financed Goods / Asset Value',
+    'AMT_ANNUITY': 'Annual Loan Installment (Annuity)',
+    'CREDIT_INCOME_RATIO': 'Loan-to-Income Leverage Ratio',
+    'ANNUITY_INCOME_RATIO': 'Annual Debt-Service-to-Income Ratio',
+    'CREDIT_TERM': 'Implicit Amortization Rate (Annuity/Credit)',
+    'DAYS_BIRTH': 'Applicant Age / Credit History Maturity',
+    'DAYS_EMPLOYED': 'Employment Tenure Length',
+    'DAYS_EMPLOYED_RATIO': 'Career Stability Ratio (Tenure/Age)',
+    'DAYS_EMPLOYED_ANOM': 'Unverified / Retired Employment Flag',
+    'FLAG_OWN_CAR_Y': 'Vehicle Ownership Asset',
+    'FLAG_OWN_REALTY_Y': 'Real Estate / Property Ownership',
+    'FLAG_DOCUMENT_3': 'Submitted Primary Supporting Document #3',
+    'FLAG_DOCUMENT_8': 'Submitted Supporting Document #8',
+    'OBS_30_CNT_SOCIAL_CIRCLE': 'Social Network Minor Delinquency Count (30d)',
+    'OBS_60_CNT_SOCIAL_CIRCLE': 'Social Network Delinquency Count (60d)',
+    'DEF_30_CNT_SOCIAL_CIRCLE': 'Social Network Defaults (30d)',
+    'REGION_RATING_CLIENT': 'Regional Credit Risk Tier',
+    'REGION_RATING_CLIENT_W_CITY': 'City-Adjusted Regional Risk Tier',
+    'loan_amount': 'Requested Microfinance Loan Amount (USD)',
+    'term_in_months': 'Microfinance Repayment Term (Months)',
+    'MPI': 'Regional Multidimensional Poverty Index (MPI)',
+    'rural_pct': 'Rural Borrower Concentration (%)',
+}
+
+
+def friendly_feature_label(feat):
+    """Translates raw column/one-hot identifiers into plain-English banking explanations."""
+    if feat in _FRIENDLY_MAP:
+        return _FRIENDLY_MAP[feat]
+    prefixes = [
+        ('OCCUPATION_TYPE_', 'Occupation: '),
+        ('NAME_EDUCATION_TYPE_', 'Education Level: '),
+        ('NAME_INCOME_TYPE_', 'Income Source: '),
+        ('NAME_FAMILY_STATUS_', 'Marital Status: '),
+        ('repayment_interval_', 'Repayment Schedule: '),
+        ('sector_', 'Business Sector: '),
+        ('world_region_', 'World Region: '),
+        ('country_', 'Country: '),
+        ('currency_', 'Loan Currency: '),
+        ('Loan_Theme_Type_', 'Loan Program Theme: '),
+        ('WALLSMATERIAL_MODE_', 'Housing Construction: '),
+    ]
+    for pref, title in prefixes:
+        if feat.startswith(pref):
+            return title + feat[len(pref):].replace('_', ' ')
+    return feat.replace('_', ' ').title()
+
+
+def _scale_num(num_str, suffix):
+    val = float(num_str.replace(',', ''))
+    if suffix:
+        s = suffix.lower()
+        if s == 'k':
+            val *= 1000.0
+        elif s == 'm':
+            val *= 1_000_000.0
+    return val
+
+
+def _match_category_option(feature_cols, cat_prefix, text_low, aliases=None):
+    opts = sorted([c for c in feature_cols if c.startswith(cat_prefix)])
+    if not opts:
+        return None
+    if aliases:
+        for kw, target_suffix in aliases:
+            if kw in text_low:
+                cand = f"{cat_prefix}{target_suffix}"
+                if cand in opts:
+                    return cand
+    # Fallback: direct substring match against normalized option suffix (longest match first)
+    scored = []
+    for opt in opts:
+        raw_name = opt[len(cat_prefix):].replace('_', ' ').lower()
+        tokens = [t for t in raw_name.split() if len(t) >= 3]
+        if raw_name in text_low:
+            scored.append((len(raw_name) + 100, opt))
+        elif tokens and all(t in text_low for t in tokens):
+            scored.append((len(raw_name) + 10, opt))
+    if scored:
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored[0][1]
+    return None
+
+
+def parse_case_text(bundle, text):
+    """
+    Parses a natural-language or key-value applicant case description into
+    structured form fields (numeric, categories, gender) for live scoring.
+    """
+    prefix = bundle['prefix']
+    feats = bundle['feature_columns']
+    t_raw = (text or '').strip()
+    t = t_raw.lower()
+
+    numeric = {}
+    categories = {}
+    matched_notes = []
+    gender = None
+
+    if re.search(r'\b(female|woman|girl|she|her)\b', t):
+        gender = 0
+        matched_notes.append('Audit Gender = Female (0)')
+    elif re.search(r'\b(male|man|boy|he|his)\b', t):
+        gender = 1
+        matched_notes.append('Audit Gender = Male (1)')
+
+    if prefix == 'hc':
+        m = re.search(r'(?:annual\s+)?income(?:\s+(?:is|of|around))?\s*[:=]?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\b|\bearns?\s+\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\b', t)
+        if m:
+            val = _scale_num(m.group(1) or m.group(3), m.group(2) or m.group(4))
+            numeric['AMT_INCOME_TOTAL'] = val
+            matched_notes.append(f"Annual Income = {val:,.0f}")
+
+        m = re.search(r'(?:credit(?!\s+score)|loan|apply(?:ing)?|request(?:s|ing|ed)?|borrow(?:s|ing)?)(?:\s+(?:for|a|an|the|amount|principal|of))*\s*[:=]?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\b|\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\s*loan\b', t)
+        if m:
+            val = _scale_num(m.group(1) or m.group(3), m.group(2) or m.group(4))
+            numeric['AMT_CREDIT'] = val
+            matched_notes.append(f"Loan Credit = {val:,.0f}")
+
+        m = re.search(r'goods?(?:\s+(?:price|value|worth|of|for))?\s*[:=]?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\b|\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\s*goods?\b', t)
+        if m:
+            val = _scale_num(m.group(1) or m.group(3), m.group(2) or m.group(4))
+            numeric['AMT_GOODS_PRICE'] = val
+            matched_notes.append(f"Goods Price = {val:,.0f}")
+
+        m = re.search(r'(?:annuity|installment|emi)(?:\s+(?:is|of))?\s*[:=]?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\b', t)
+        if m:
+            val = _scale_num(m.group(1), m.group(2))
+            numeric['AMT_ANNUITY'] = val
+            matched_notes.append(f"Annuity = {val:,.0f}")
+
+        # Individual external credit scores (e.g. ext_source_3=0.22 or score 2: 0.7)
+        specific_scores = {}
+        for idx, val_str, pct in re.findall(r'(?:ext[_\s]*source[_\s]*|external\s+score\s*|credit\s+score\s*)([123])\s*[:=is]?\s*(0?\.\d+|1(?:\.0+)?|\d{1,3})\s*(%)?', t):
+            sv = float(val_str)
+            if pct or sv > 1.0:
+                sv = min(1.0, sv / 100.0)
+            specific_scores[int(idx)] = round(sv, 3)
+
+        if specific_scores:
+            for idx, sv in specific_scores.items():
+                numeric[f'EXT_SOURCE_{idx}'] = sv
+                matched_notes.append(f"EXT_SOURCE_{idx} = {sv:.2f}")
+        else:
+            m = re.search(r'(?:ext(?:ernal)?|credit)\s+scores?(?:\s+(?:are|is|of|around|at))?\s*[:=]?\s*(0?\.\d+|1(?:\.0+)?)', t)
+            if m:
+                sv = min(1.0, max(0.0, float(m.group(1))))
+                numeric['EXT_SOURCE_1'] = numeric['EXT_SOURCE_2'] = numeric['EXT_SOURCE_3'] = sv
+                matched_notes.append(f"All External Scores = {sv:.2f}")
+            elif re.search(r'\b(low|poor|weak|bad)\s+(?:external\s+|credit\s+)?scores?\b|\bpoor\s+credit\b', t):
+                numeric['EXT_SOURCE_1'] = numeric['EXT_SOURCE_2'] = numeric['EXT_SOURCE_3'] = 0.22
+                matched_notes.append("External Scores = 0.22 (Low/Poor)")
+            elif re.search(r'\b(high|strong|prime|excellent|good)\s+(?:external\s+|credit\s+)?scores?\b|\bstrong\s+credit\b', t):
+                numeric['EXT_SOURCE_1'] = numeric['EXT_SOURCE_2'] = numeric['EXT_SOURCE_3'] = 0.78
+                matched_notes.append("External Scores = 0.78 (Strong/Prime)")
+
+        m = re.search(r'\bage\s*[:=is]?\s*(\d{2})\b|\b(\d{2})[-\s]+(?:year|yr)[-\s]*old\b', t)
+        if m:
+            age_val = int(m.group(1) or m.group(2))
+            if 18 <= age_val <= 85:
+                numeric['age_years'] = age_val
+                matched_notes.append(f"Age = {age_val}y")
+
+        if re.search(r'\b(unemployed|retired|pensioner|no\s+employment|0\s+years?\s+employ)', t):
+            numeric['emp_years'] = 0.0
+            matched_notes.append("Employment = 0y (Retired/Unemployed)")
+        else:
+            m = re.search(r'(?:employ(?:ed|ment)(?:\s+(?:for|length|tenure|of))?|tenure(?:\s+of)?)\s*[:=is]?\s*([\d.]+)\s*(years?|yrs?|y|months?|mos?)\b|([\d.]+)\s*(years?|yrs?)\s+employ', t)
+            if m:
+                num_s = m.group(1) or m.group(3)
+                unit = (m.group(2) or m.group(4) or 'years').lower()
+                emp_val = float(num_s) / 12.0 if unit.startswith('m') else float(num_s)
+                numeric['emp_years'] = round(emp_val, 1)
+                matched_notes.append(f"Employment = {numeric['emp_years']}y")
+
+        if re.search(r'\b(no\s+car|without\s+(?:a\s+)?car|car\s*[:=]\s*0|doesn\'?t\s+own\s+(?:a\s+)?car)\b', t):
+            numeric['FLAG_OWN_CAR_Y'] = 0
+            matched_notes.append("Owns Car = No")
+        elif re.search(r'\b(owns?\s+(?:a\s+)?car|has\s+(?:a\s+)?car|with\s+car|car\s+owner|car\s*[:=]\s*1)\b', t):
+            numeric['FLAG_OWN_CAR_Y'] = 1
+            matched_notes.append("Owns Car = Yes")
+
+        occ = _match_category_option(feats, 'OCCUPATION_TYPE_', t, aliases=[
+            ('driver', 'Drivers'),
+            ('medicine', 'Medicine_staff'),
+            ('nurse', 'Medicine_staff'),
+            ('doctor', 'Medicine_staff'),
+            ('low skill', 'Low_skill_Laborers'),
+            ('low-skill', 'Low_skill_Laborers'),
+            ('labor', 'Laborers'),
+            ('accountant', 'Accountants'),
+            ('manager', 'Managers'),
+            ('sales', 'Sales_staff'),
+            ('core staff', 'Core_staff'),
+            ('security', 'Security_staff'),
+            ('tech', 'High_skill_tech_staff'),
+            ('it staff', 'High_skill_tech_staff'),
+            ('cleaning', 'Cleaning_staff'),
+            ('chef', 'Cooking_staff'),
+            ('cook', 'Cooking_staff'),
+        ])
+        if occ:
+            categories['OCCUPATION_TYPE_'] = occ
+            matched_notes.append("Occupation = " + occ.replace('OCCUPATION_TYPE_', '').replace('_', ' '))
+
+        edu = _match_category_option(feats, 'NAME_EDUCATION_TYPE_', t, aliases=[
+            ('incomplete higher', 'Incomplete_higher'),
+            ('lower secondary', 'Lower_secondary'),
+            ('higher education', 'Higher_education'),
+            ('university', 'Higher_education'),
+            ('bachelor', 'Higher_education'),
+            ('academic', 'Academic_degree'),
+            ('phd', 'Academic_degree'),
+            ('secondary', 'Secondary_secondary_special'),
+            ('high school', 'Secondary_secondary_special'),
+        ])
+        if edu:
+            categories['NAME_EDUCATION_TYPE_'] = edu
+            matched_notes.append("Education = " + edu.replace('NAME_EDUCATION_TYPE_', '').replace('_', ' '))
+
+        inc_t = _match_category_option(feats, 'NAME_INCOME_TYPE_', t, aliases=[
+            ('pensioner', 'Pensioner'),
+            ('retired', 'Pensioner'),
+            ('state servant', 'State_servant'),
+            ('government', 'State_servant'),
+            ('commercial', 'Commercial_associate'),
+            ('business', 'Commercial_associate'),
+            ('working', 'Working'),
+            ('salaried', 'Working'),
+        ])
+        if inc_t:
+            categories['NAME_INCOME_TYPE_'] = inc_t
+            matched_notes.append("Income Type = " + inc_t.replace('NAME_INCOME_TYPE_', '').replace('_', ' '))
+
+    else:
+        m = re.search(r'(?:loan(?:\s+amount)?|apply(?:ing)?|request(?:s|ing|ed)?|borrow(?:s|ing)?)(?:\s+(?:for|a|an|of))*\s*[:=]?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\b|\$\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\s*loan\b', t)
+        if m:
+            val = _scale_num(m.group(1) or m.group(3), m.group(2) or m.group(4))
+            numeric['loan_amount'] = val
+            matched_notes.append(f"Loan Amount = ${val:,.0f}")
+
+        m = re.search(r'(?:term(?:\s+of)?|for)\s*[:=]?\s*(\d+)\s*[-\s]?(?:months?|mos?\b)|(\d+)\s*[-\s]?(?:month|mo)\b', t)
+        if m:
+            term_v = int(m.group(1) or m.group(2))
+            numeric['term_in_months'] = term_v
+            matched_notes.append(f"Term = {term_v} months")
+
+        m = re.search(r'mpi(?:\s+(?:of|is|=|:))?\s*(0?\.\d+)', t)
+        if m:
+            mpi_v = float(m.group(1))
+            numeric['MPI'] = mpi_v
+            matched_notes.append(f"MPI Poverty = {mpi_v:.3f}")
+        elif 'high poverty' in t:
+            numeric['MPI'] = 0.45
+            matched_notes.append("MPI Poverty = 0.45 (High Poverty)")
+        elif 'low poverty' in t:
+            numeric['MPI'] = 0.05
+            matched_notes.append("MPI Poverty = 0.05 (Low Poverty)")
+
+        m = re.search(r'rural(?:\s+share)?(?:\s+of|\s*[:=is])?\s*([\d.]+)\s*%?|([\d.]+)\s*%\s*rural', t)
+        if m:
+            rv = min(100.0, float(m.group(1) or m.group(2)))
+            numeric['rural_pct'] = rv
+            matched_notes.append(f"Rural Share = {rv:.0f}%")
+        elif 'urban' in t:
+            numeric['rural_pct'] = 15.0
+            matched_notes.append("Rural Share = 15% (Urban)")
+        elif 'rural' in t:
+            numeric['rural_pct'] = 85.0
+            matched_notes.append("Rural Share = 85% (Rural)")
+
+        rep = _match_category_option(feats, 'repayment_interval_', t, aliases=[
+            ('irregular', 'irregular'),
+            ('monthly', 'monthly'),
+            ('bullet', 'bullet'),
+            ('weekly', 'weekly'),
+        ])
+        if rep:
+            categories['repayment_interval_'] = rep
+            matched_notes.append("Schedule = " + rep.replace('repayment_interval_', '').title())
+
+        sec = _match_category_option(feats, 'sector_', t, aliases=[
+            ('farmer', 'Agriculture'),
+            ('farming', 'Agriculture'),
+            ('crop', 'Agriculture'),
+            ('shop', 'Retail'),
+            ('store', 'Retail'),
+            ('school', 'Education'),
+            ('tuition', 'Education'),
+            ('college', 'Education'),
+            ('bakery', 'Food'),
+            ('grocery', 'Food'),
+        ])
+        if sec:
+            categories['sector_'] = sec
+            matched_notes.append("Sector = " + sec.replace('sector_', '').replace('_', ' '))
+
+        reg = _match_category_option(feats, 'world_region_', t, aliases=[
+            ('sub-saharan', 'Sub_Saharan_Africa'),
+            ('africa', 'Sub_Saharan_Africa'),
+            ('south asia', 'South_Asia'),
+            ('pakistan', 'South_Asia'),
+            ('india', 'South_Asia'),
+            ('east asia', 'East_Asia_and_the_Pacific'),
+            ('philippines', 'East_Asia_and_the_Pacific'),
+            ('latin america', 'Latin_America_and_the_Caribbean'),
+            ('middle east', 'Arab_States'),
+        ])
+        if reg:
+            categories['world_region_'] = reg
+            matched_notes.append("Region = " + reg.replace('world_region_', '').replace('_', ' '))
+
+    return {
+        'numeric': numeric,
+        'categories': categories,
+        'gender': gender,
+        'matched_notes': matched_notes,
     }

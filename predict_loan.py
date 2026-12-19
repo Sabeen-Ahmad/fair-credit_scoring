@@ -1,89 +1,23 @@
 import argparse
 import sys
 from pathlib import Path
-import joblib
-import numpy as np
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from src.fair_glm import (
-    predict_baseline,
-    predict_penalized_fair_glm,
-    apply_platt_calibrator,
+from src.inference import (
+    load_bundle,
+    load_scenarios_df,
+    set_one_hot,
+    recompute_hc_ratios,
+    score_applicant,
 )
-
-MODELS_DIR = BASE_DIR / 'models'
-PROCESSED_DIR = BASE_DIR / 'data' / 'processed'
-
-
-def _set_one_hot(row_dict, feature_cols, prefix, active_col):
-    for col in feature_cols:
-        if col.startswith(prefix):
-            row_dict[col] = 0
-    if active_col in row_dict:
-        row_dict[active_col] = 1
-
-
-def _recompute_hc_ratios(row_dict):
-    inc = max(float(row_dict.get('AMT_INCOME_TOTAL', 1.0)), 1.0)
-    cred = max(float(row_dict.get('AMT_CREDIT', 1.0)), 1.0)
-    ann = float(row_dict.get('AMT_ANNUITY', 0.0))
-    birth = min(float(row_dict.get('DAYS_BIRTH', -15000.0)), -1.0)
-    emp = float(row_dict.get('DAYS_EMPLOYED', -1000.0))
-
-    if 'CREDIT_INCOME_RATIO' in row_dict:
-        row_dict['CREDIT_INCOME_RATIO'] = cred / inc
-    if 'ANNUITY_INCOME_RATIO' in row_dict:
-        row_dict['ANNUITY_INCOME_RATIO'] = ann / inc
-    if 'CREDIT_TERM' in row_dict:
-        row_dict['CREDIT_TERM'] = ann / cred
-    if 'DAYS_EMPLOYED_RATIO' in row_dict:
-        row_dict['DAYS_EMPLOYED_RATIO'] = emp / birth
-
-
-def _top_contributions(bundle, X_row_df, top_k=5):
-    sc = bundle['sc_guard']
-    w = np.asarray(bundle['m_guard']['coef'], dtype=float)
-    feats = bundle['feature_columns']
-    x_scaled = sc.transform(X_row_df[feats])[0]
-    contribs = list(zip(feats, x_scaled * w))
-    pos = sorted([c for c in contribs if c[1] > 0], key=lambda t: t[1], reverse=True)[:top_k]
-    neg = sorted([c for c in contribs if c[1] < 0], key=lambda t: t[1])[:top_k]
-    return pos, neg
-
-
-def score_applicant(bundle, row_dict, gender_label='Female (0)'):
-    """Scores a single applicant dictionary across Plain LR, Fair GLM + Guard (Platt), and XGBoost."""
-    feats = bundle['feature_columns']
-    X_row = pd.DataFrame([{f: float(row_dict.get(f, 0.0)) for f in feats}], columns=feats)
-
-    p_plain = float(predict_baseline(bundle['base_plain'], X_row)[0])
-    p_fair = float(predict_penalized_fair_glm(bundle['sc_fair'], bundle['m_fair'], X_row)[0])
-    p_guard_raw = predict_penalized_fair_glm(bundle['sc_guard'], bundle['m_guard'], X_row)
-    p_guard = float(apply_platt_calibrator(bundle['platt_cal'], p_guard_raw)[0])
-    p_xgb = float(bundle['xgb_model'].predict_proba(X_row)[:, 1][0])
-
-    pos_drivers, neg_drivers = _top_contributions(bundle, X_row, top_k=5)
-    ths = bundle['thresholds_80']
-
-    return {
-        'gender_audit': gender_label,
-        'models': {
-            'Fair GLM + Guard (Platt)': (p_guard, float(ths['Fair GLM + Guard (Platt)'])),
-            'Fair GLM (L-BFGS-B)': (p_fair, float(ths['Fair GLM (L-BFGS-B)'])),
-            'Plain LR (Unconstrained)': (p_plain, float(ths['Plain LR'])),
-            'XGBoost (Black-Box)': (p_xgb, float(ths['XGBoost'])),
-        },
-        'pos_drivers': pos_drivers,
-        'neg_drivers': neg_drivers,
-    }
 
 
 def print_decision_report(bundle, row_dict, title, gender_val=0):
     gender_label = 'Female (0)' if int(gender_val) == 0 else 'Male (1)'
-    res = score_applicant(bundle, row_dict, gender_label=gender_label)
+    res = score_applicant(bundle, row_dict, gender_val=gender_val, top_k=5)
     p_g, th_g = res['models']['Fair GLM + Guard (Platt)']
     primary_dec = 'APPROVED' if p_g >= th_g else 'DECLINED'
 
@@ -124,13 +58,10 @@ def print_decision_report(bundle, row_dict, title, gender_val=0):
     print("  + Positive Drivers : " + ("; ".join(f"{f} ({c:+.3f})" for f, c in res['pos_drivers']) or "None"))
     print("  - Risk Drivers     : " + ("; ".join(f"{f} ({c:+.3f})" for f, c in res['neg_drivers']) or "None"))
 
-    # Counterfactual gender check
-    other_gender = 'Male (1)' if int(gender_val) == 0 else 'Female (0)'
-    res_cf = score_applicant(bundle, row_dict, gender_label=other_gender)
-    p_cf, _ = res_cf['models']['Fair GLM + Guard (Platt)']
+    other_gender = res['counterfactual_gender']
     print(
         f"\nCounterfactual Check (Flipping Gender {gender_label} -> {other_gender}): "
-        f"Prob = {p_cf:.4f} | Diff = {abs(p_g - p_cf):.6f} (0% Disparate Treatment)"
+        f"Prob = {p_g:.4f} | Diff = {res['counterfactual_diff']:.6f} (0% Disparate Treatment)"
     )
     print("=" * 72)
 
@@ -155,7 +86,7 @@ def _prompt_category(row_dict, feature_cols, prefix, title):
     if raw.isdigit():
         idx = int(raw) - 1
         if 0 <= idx < len(display_opts):
-            _set_one_hot(row_dict, feature_cols, prefix, display_opts[idx])
+            set_one_hot(row_dict, feature_cols, prefix, display_opts[idx])
 
 
 def _interactive_edit(bundle, row_dict):
@@ -180,7 +111,7 @@ def _interactive_edit(bundle, row_dict):
                 row_dict['FLAG_OWN_CAR_Y'] = int(car_raw)
         _prompt_category(row_dict, feats, 'OCCUPATION_TYPE_', 'Occupation Type')
         _prompt_category(row_dict, feats, 'NAME_EDUCATION_TYPE_', 'Education Level')
-        _recompute_hc_ratios(row_dict)
+        recompute_hc_ratios(row_dict)
     else:
         print("\nEnter microfinance loan conditions (press Enter to keep default):")
         row_dict['loan_amount'] = _prompt_float('Loan Amount (USD)', row_dict.get('loan_amount', 500))
@@ -196,15 +127,6 @@ def _interactive_edit(bundle, row_dict):
     return row_dict, gender_val
 
 
-def load_bundle(prefix):
-    bundle_path = MODELS_DIR / f"{prefix}_bundle.joblib"
-    if not bundle_path.exists():
-        raise FileNotFoundError(
-            f"Missing {bundle_path}. Run '.venv\\Scripts\\python.exe src/run_full_pipeline.py' first to save trained model bundles."
-        )
-    return joblib.load(bundle_path)
-
-
 def run_cli(args):
     if args.dataset:
         prefix = 'hc' if args.dataset.lower() in ('hc', 'home_credit', 'homecredit') else 'kiva'
@@ -214,8 +136,7 @@ def run_cli(args):
         gender_val = int(args.gender) if args.gender is not None else 0
 
         if args.preset:
-            scen_file = PROCESSED_DIR / ('test_scenarios_home_credit.csv' if prefix == 'hc' else 'test_scenarios_kiva.csv')
-            scen_df = pd.read_csv(scen_file)
+            scen_df = load_scenarios_df(prefix)
             match = scen_df[scen_df['scenario_id'].str.upper() == args.preset.upper()]
             if len(match) == 0:
                 raise ValueError(f"Unknown preset '{args.preset}'. Available: {list(scen_df['scenario_id'])}")
@@ -235,12 +156,11 @@ def run_cli(args):
                     raise ValueError(f"Unknown feature '{k}' for dataset '{prefix}'")
                 row_dict[k] = float(v)
             if prefix == 'hc':
-                _recompute_hc_ratios(row_dict)
+                recompute_hc_ratios(row_dict)
 
         print_decision_report(bundle, row_dict, title, gender_val=gender_val)
         return
 
-    # Interactive menu loop
     print("\n" + "#" * 72)
     print("FAIR CREDIT SCORING :: RUNTIME LOAN APPROVAL & FAIRNESS AUDITOR")
     print("#" * 72)
@@ -254,8 +174,7 @@ def run_cli(args):
             break
         prefix = 'hc' if ds_choice == '1' else 'kiva'
         bundle = load_bundle(prefix)
-        scen_file = PROCESSED_DIR / ('test_scenarios_home_credit.csv' if prefix == 'hc' else 'test_scenarios_kiva.csv')
-        scen_df = pd.read_csv(scen_file) if scen_file.exists() else pd.DataFrame()
+        scen_df = load_scenarios_df(prefix)
 
         print(f"\nLoaded {bundle['dataset_name']} bundle (lambda={bundle['selected_lambda']}).")
         print("  a) Pick from curated realistic test applicants (and optionally tweak)")
@@ -296,7 +215,7 @@ def run_cli(args):
 def main():
     parser = argparse.ArgumentParser(description='Runtime Fair Credit Scoring Loan Approval CLI')
     parser.add_argument('--dataset', type=str, default=None, help='Dataset: hc or kiva (non-interactive)')
-    parser.add_argument('--preset', type=str, default=None, help='Scenario preset ID e.g. HC-04F or KV-02F')
+    parser.add_argument('--preset', type=str, default=None, help='Scenario preset ID e.g. HC-04M or KV-02F')
     parser.add_argument('--gender', type=int, default=None, help='Audit gender 0=Female, 1=Male')
     parser.add_argument('--set', action='append', help='Feature override e.g. --set AMT_INCOME_TOTAL=60000')
     args = parser.parse_args()
